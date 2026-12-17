@@ -499,6 +499,7 @@ cc_library(
         "//xla/tsl/platform:logging",
         "//xla/tsl/util:sorted_range",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:function_ref",
@@ -520,8 +521,11 @@ xla_cc_test(
     deps = [
         ":kernel_reuse_cache",
         ":kernel_reuse_cache_proto_cc",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/core:launch_dimensions",
         "//xla/codegen/emitters:kernel_arguments",
+        "//xla/service:buffer_allocation",
         "//xla/stream_executor:launch_dim",
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/concurrency:future",
@@ -529,6 +533,8 @@ xla_cc_test(
         "//xla/tsl/util/proto:proto_matchers",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/synchronization",
         "@com_google_googletest//:gtest",
     ],
 )

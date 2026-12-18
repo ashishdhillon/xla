@@ -1607,18 +1607,23 @@ void RegisterDistributedDeviceErrorListener(
       });
 }
 
-// Resolves the share of device-to-device copy streams reserved for ready
-// transfers: XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION if it is set, otherwise
-// `option`. Falls back to `option` if the environment variable is invalid.
-double ResolveReadyD2dStreamFraction(double option) {
-  float fraction = static_cast<float>(option);
-  // `ReadFloatFromEnvVar` keeps `option` when the variable is unset.
+// Picks the share of device-to-device copy streams reserved for ready
+// transfers:
+//  - XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION if set and valid.
+//  - Otherwise `option` if set (including 0 = off).
+//  - Otherwise 0.25 when `num_nodes > 1`, or 0 on a single host.
+double ResolveReadyD2dStreamFraction(std::optional<double> option,
+                                     int num_nodes) {
+  const double default_fraction = option.value_or(num_nodes > 1 ? 0.25 : 0.0);
+  float fraction = static_cast<float>(default_fraction);
+  // `ReadFloatFromEnvVar` keeps `default_fraction` when the variable is unset.
   absl::Status status = tsl::ReadFloatFromEnvVar(
       "XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION", fraction, &fraction);
   if (!status.ok() || !std::isfinite(fraction)) {
     LOG(ERROR) << "Invalid XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION (" << status
-               << "); using ready_d2d_stream_fraction=" << option << ".";
-    return option;
+               << "); using ready_d2d_stream_fraction=" << default_fraction
+               << ".";
+    return default_fraction;
   }
   return static_cast<double>(fraction);
 }
@@ -2531,8 +2536,8 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
       LocalClient * xla_client,
       GetGpuXlaClient(options.platform_name, options.allowed_devices));
   std::map<int, std::unique_ptr<LocalDeviceState>> local_device_states;
-  const double ready_d2d_stream_fraction =
-      ResolveReadyD2dStreamFraction(options.ready_d2d_stream_fraction);
+  const double ready_d2d_stream_fraction = ResolveReadyD2dStreamFraction(
+      options.ready_d2d_stream_fraction, options.num_nodes);
   ABSL_ASSIGN_OR_RETURN(
       local_device_states,
       BuildLocalDeviceStates(

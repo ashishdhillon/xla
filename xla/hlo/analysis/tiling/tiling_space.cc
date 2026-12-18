@@ -149,12 +149,6 @@ int64_t GetResultDimensionOffset(const HloInstruction& hlo,
   return offset;
 }
 
-bool IsIndexWiseVariadic(const HloInstruction& hlo) {
-  return HloPredicateIsOp<HloOpcode::kAllGather, HloOpcode::kReduceScatter>(
-             &hlo) &&
-         hlo.operand_count() > 1;
-}
-
 bool HasUniformOutputTiles(const HloInstruction& hlo) {
   return hlo.opcode() == HloOpcode::kReduce && hlo.shape().IsTuple();
 }

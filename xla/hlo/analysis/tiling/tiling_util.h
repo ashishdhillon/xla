@@ -40,6 +40,12 @@ bool IsSameShapeMultiOutputFusion(absl::Span<const HloInstructionAdaptor> roots,
 bool IsSameShapeMultiOutputFusion(const HloFusionInstruction& fusion,
                                   Shape::Equal eq);
 
+// Returns true if `hlo` is a tuple-producing instruction whose output `k`
+// depends only on operand `k`, with the same tile mapping for every `k`.
+//
+// Currently multi-operand all-gather and reduce-scatter qualify.
+bool IsIndexWiseVariadic(const HloInstruction& hlo);
+
 // Triton requires that all block dimensions are a power of 2.
 // TODO(b/353484968): Delete this function once we have constraints to only
 // propagate tile sizes that are a power of 2.

@@ -201,6 +201,7 @@ cc_library(
         ":constraint_expression",
         ":reshape_analysis",
         ":tile",
+        ":tiling_util",
         "//xla:literal_util",
         "//xla:permutation_util",
         "//xla:shape_util",
@@ -289,6 +290,7 @@ xla_cc_test(
     deps = [
         ":constraint_expression",
         ":tile",
+        ":tiling_util",
         "//xla:xla_proto_cc",
         "//xla/hlo/analysis:indexing_test_utils",
         "//xla/hlo/analysis:interval",
@@ -317,6 +319,7 @@ cc_library(
     deps = [
         ":tile",
         ":tiled_hlo",
+        ":tiling_util",
         "//xla:permutation_util",
         "//xla:shape_util",
         "//xla:status_macros",

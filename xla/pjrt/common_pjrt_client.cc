@@ -3814,7 +3814,8 @@ absl::Status CommonPjRtClient::PrepareArguments(
         is_error = true;
       }
 
-      // Definition events are never modified after buffer construction.
+      // Definition events cannot be modified while a usage or donation hold is
+      // active (in-place writes acquire an exclusive donation hold).
       accumulate_definition_events(device_buffer->definition_events());
       // If we are trying to donate this buffer, we must wait on its usage
       // events as well as its definition events to ensure that all reads on
@@ -7297,8 +7298,9 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
     }
 
     absl::Status WaitUntilBufferReadyOnStream(std::intptr_t stream) override {
-      return external_reference_.buffer()->WaitUntilBufferReadyOnStream(
-          raw_buffer_->memory_space(), stream);
+      return external_reference_.parent()
+          ->WaitUntilExternalReferenceReadyOnStream(raw_buffer_->memory_space(),
+                                                    stream);
     }
 
     ~ScopedHoldAsExternalReference() override = default;

@@ -160,24 +160,101 @@ class LowerBroadcastInDim
   }
 };
 
+class CanonicalizeMultiDimReduce
+    : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+ private:
+  mlir::LogicalResult matchAndRewrite(
+      stablehlo::ReduceOp op, mlir::PatternRewriter& rewriter) const override {
+    llvm::ArrayRef<int64_t> dimensions = op.getDimensions();
+    if (dimensions.size() <= 1) {
+      return rewriter.notifyMatchFailure(
+          op, "Reduction already has at most one reduced dimension.");
+    }
+
+    SmallVector<int64_t> sorted_dims(dimensions.begin(), dimensions.end());
+    llvm::sort(sorted_dims);
+
+    SmallVector<Value> reduce_inputs(op.getInputs().begin(),
+                                     op.getInputs().end());
+    SmallVector<int64_t> shape(
+        cast<RankedTensorType>(reduce_inputs[0].getType()).getShape());
+    int64_t rank = shape.size();
+    int64_t num_reduced = sorted_dims.size();
+    int64_t first = sorted_dims.front();
+    int64_t last = sorted_dims.back();
+
+    // Transpose if the reduced dimensions are not contiguous.
+    bool is_contiguous = (last - first + 1 == num_reduced);
+    if (!is_contiguous) {
+      SmallVector<bool> is_reduced(rank, false);
+      for (int64_t d : sorted_dims) {
+        is_reduced[d] = true;
+      }
+      SmallVector<int64_t> permutation;
+      SmallVector<int64_t> transposed_shape;
+      permutation.reserve(rank);
+      transposed_shape.reserve(rank);
+      for (int64_t i = 0; i < rank; ++i) {
+        if (!is_reduced[i]) {
+          permutation.push_back(i);
+          transposed_shape.push_back(shape[i]);
+        }
+      }
+      for (int64_t d : sorted_dims) {
+        permutation.push_back(d);
+        transposed_shape.push_back(shape[d]);
+      }
+      for (Value& val : reduce_inputs) {
+        Type elem_type = cast<RankedTensorType>(val.getType()).getElementType();
+        val = stablehlo::TransposeOp::create(
+            rewriter, op.getLoc(),
+            RankedTensorType::get(transposed_shape, elem_type), val,
+            rewriter.getDenseI64ArrayAttr(permutation));
+      }
+      shape = std::move(transposed_shape);
+      first = rank - num_reduced;
+      last = rank - 1;
+    }
+
+    // Collapse the reduced dimensions into a single dimension.
+    SmallVector<int64_t> collapsed_shape;
+    collapsed_shape.reserve(rank - num_reduced + 1);
+    for (int64_t i = 0; i < first; ++i) {
+      collapsed_shape.push_back(shape[i]);
+    }
+    int64_t reduced_size = 1;
+    for (int64_t i = first; i <= last; ++i) {
+      reduced_size *= shape[i];
+    }
+    collapsed_shape.push_back(reduced_size);
+    for (int64_t i = last + 1; i < rank; ++i) {
+      collapsed_shape.push_back(shape[i]);
+    }
+    for (Value& val : reduce_inputs) {
+      Type elem_type = cast<RankedTensorType>(val.getType()).getElementType();
+      val = stablehlo::ReshapeOp::create(
+          rewriter, op.getLoc(),
+          RankedTensorType::get(collapsed_shape, elem_type), val);
+    }
+
+    auto new_reduce = stablehlo::ReduceOp::create(
+        rewriter, op.getLoc(), op.getResultTypes(), reduce_inputs,
+        op.getInitValues(), rewriter.getDenseI64ArrayAttr({first}));
+    rewriter.inlineRegionBefore(op.getBody(), new_reduce.getBody(),
+                                new_reduce.getBody().end());
+    rewriter.replaceOp(op, new_reduce.getResults());
+    return mlir::success();
+  }
+};
+
 class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
  public:
   using OpRewritePattern::OpRewritePattern;
 
  private:
-  Type RemoveDimension(Type type, int32_t axis) const {
-    auto ranked_type = cast<RankedTensorType>(type);
-    auto shape = ranked_type.getShape();
-    SmallVector<int64_t> new_shape;
-    new_shape.reserve(shape.size() - 1);
-    for (int i = 0; i < shape.size(); ++i) {
-      if (i != axis) {
-        new_shape.push_back(shape[i]);
-      }
-    }
-    return RankedTensorType::get(new_shape, ranked_type.getElementType());
-  }
-
   // Checks if a single init_value is a neutral constant for the reducer op.
   bool IsInitValueNeutral(mlir::Operation& reducer_op, Value init_val) const {
     auto const_op = init_val.getDefiningOp<stablehlo::ConstantOp>();
@@ -425,25 +502,15 @@ class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
 
   mlir::LogicalResult matchAndRewrite(
       stablehlo::ReduceOp op, mlir::PatternRewriter& rewriter) const override {
-    auto dimensions = op.getDimensions();
-    if (dimensions.empty()) {
-      absl::string_view error_text =
-          "Reduction must have at least one dimension.";
-      op.emitError(error_text);
-      return rewriter.notifyMatchFailure(op->getLoc(), error_text);
+    llvm::ArrayRef<int64_t> dimensions = op.getDimensions();
+    if (dimensions.size() != 1) {
+      return rewriter.notifyMatchFailure(
+          op, "Only reductions with a single reduced dimension are supported.");
     }
-
-    // Sort axes descending so peeling higher dimensions doesn't shift the
-    // index positions of remaining lower dimensions.
-    SmallVector<int64_t> sorted_dims(dimensions.begin(), dimensions.end());
-    std::sort(sorted_dims.begin(), sorted_dims.end(), std::greater<int64_t>());
-
-    SmallVector<Value> current_vals(op.getInputs().begin(),
-                                    op.getInputs().end());
+    int32_t reduce_axis = dimensions[0];
 
     // In case shlo returns a 0 rank tensor triton needs to return a scalar as
     // triton doesn't support 0 rank tensors.
-    // We only apply this to the VERY LAST reduction in the chain.
     SmallVector<Type> final_result_types;
     final_result_types.reserve(op.getNumResults());
     for (auto result : op.getResults()) {
@@ -455,37 +522,17 @@ class LowerReduce : public mlir::OpRewritePattern<stablehlo::ReduceOp> {
       }
     }
 
-    ttir::ReduceOp triton_reduce_op;
     mlir::Block& old_block = op.getBody().front();
+    // TODO(b/525357362): Study lowering argmax and argmin to separate
+    // single-input tt.reduce ops, as Triton's own argmax does (see
+    // `_argminmax_index` in python/triton/language/standard.py).
+    auto triton_reduce_op = ttir::ReduceOp::create(
+        rewriter, op.getLoc(), final_result_types, op.getInputs(), reduce_axis,
+        ttir::InThreadReductionAttr{});
 
-    // Peel off reduction dimensions one at a time from highest axis to lowest,
-    // creating a sequential chain of 1D tt.reduce instructions.
-    for (auto [k, axis] : llvm::enumerate(sorted_dims)) {
-      bool is_last = (k == sorted_dims.size() - 1);
-      SmallVector<Type> step_result_types;
-      if (is_last) {
-        step_result_types = final_result_types;
-      } else {
-        step_result_types.reserve(current_vals.size());
-        for (auto val : current_vals) {
-          step_result_types.push_back(RemoveDimension(val.getType(), axis));
-        }
-      }
-
-      // TODO(b/525357362): Study lowering argmax and argmin to separate
-      // single-input tt.reduce ops, as Triton's own argmax does (see
-      // `_argminmax_index` in python/triton/language/standard.py).
-      triton_reduce_op = ttir::ReduceOp::create(
-          rewriter, op.getLoc(), step_result_types, current_vals, axis,
-          ttir::InThreadReductionAttr{});
-
-      BuildTritonReduceBlock(op, old_block, triton_reduce_op.getCombineOp(),
-                             rewriter);
-
-      current_vals.assign(triton_reduce_op.getResults().begin(),
-                          triton_reduce_op.getResults().end());
-      rewriter.setInsertionPointAfter(triton_reduce_op);
-    }
+    BuildTritonReduceBlock(op, old_block, triton_reduce_op.getCombineOp(),
+                           rewriter);
+    rewriter.setInsertionPointAfter(triton_reduce_op);
 
     llvm::SmallVector<Value> new_results;
     if (AllInitValuesAreNeutral(op, old_block)) {
@@ -1231,10 +1278,10 @@ class StableHLOLowerToTritonPass
     // Stage 1: Lowering and Canonicalization.
     {
       mlir::RewritePatternSet patterns(mlir_context);
-      patterns.add<LowerTranspose, LowerIotaToMakeRange, LowerBroadcastInDim,
-                   LowerReduce, LowerReshape, LowerReverse, LowerAllGather,
-                   LowerAllToAll, LowerAllReduce, LowerReduceScatter>(
-          mlir_context);
+      patterns.add<CanonicalizeMultiDimReduce, LowerTranspose,
+                   LowerIotaToMakeRange, LowerBroadcastInDim, LowerReduce,
+                   LowerReshape, LowerReverse, LowerAllGather, LowerAllToAll,
+                   LowerAllReduce, LowerReduceScatter>(mlir_context);
       patterns.add<CanonicalizeDotGeneral>(mlir_context);
       patterns.add<LowerDotGeneral>(mlir_context, warp_specialization_allowed_);
       if (mlir::failed(mlir::applyPatternsGreedily(getOperation(),

@@ -596,24 +596,29 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
     return 0;
   };
 
-  std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> output_buffers;
+  using BufferTable = std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>;
+  using ArgPtrTable = std::vector<std::vector<PjRtBuffer*>>;
+  const size_t num_slots =
+      running_options.rotate_input_buffers_between_repeats ? 2 : 1;
+  std::vector<BufferTable> output_buffer_sets(num_slots);
   std::optional<std::vector<Future<>>> futures;
   futures.emplace();
-  std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> device_buffers;
-  std::vector<std::vector<PjRtBuffer*>> argument_ptrs;
+  std::vector<BufferTable> device_buffer_sets(num_slots);
+  std::vector<ArgPtrTable> argument_ptr_sets(num_slots);
   size_t argument_preparation_step = 0;
 
-  auto prepare_arguments_on_device = [&]() -> absl::Status {
+  auto prepare_arguments_on_device = [&](size_t slot) -> absl::Status {
     const size_t current_step = argument_preparation_step++;
     {
       XLA_SCOPED_LOGGING_TIMER("FunctionalHloRunner::CreateArgumentsOnDevice");
-      device_buffers.clear();
-      argument_ptrs.clear();
+      device_buffer_sets[slot].clear();
+      argument_ptr_sets[slot].clear();
       ABSL_ASSIGN_OR_RETURN(
-          device_buffers, create_argument_buffers_on_device(flatten_arguments));
+          device_buffer_sets[slot],
+          create_argument_buffers_on_device(flatten_arguments));
       absl::Status ready_status;
       for (const std::vector<std::unique_ptr<PjRtBuffer>>& per_device_buffers :
-           device_buffers) {
+           device_buffer_sets[slot]) {
         for (const std::unique_ptr<PjRtBuffer>& buffer : per_device_buffers) {
           if (buffer != nullptr) {
             ready_status.Update(buffer->GetReadyFuture().Await());
@@ -621,7 +626,8 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
         }
       }
       ABSL_RETURN_IF_ERROR(ready_status);
-      argument_ptrs = CreateArgumentPointersFromDeviceBuffers(device_buffers);
+      argument_ptr_sets[slot] =
+          CreateArgumentPointersFromDeviceBuffers(device_buffer_sets[slot]);
     }
     if (running_options.after_arguments_ready_callback != nullptr) {
       XLA_SCOPED_LOGGING_TIMER(
@@ -632,23 +638,24 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
     return absl::OkStatus();
   };
 
-  auto refresh_argument_ptrs = [&]() -> absl::Status {
+  auto refresh_argument_ptrs = [&](size_t slot) -> absl::Status {
     if (running_options.recreate_buffers_between_repeats) {
-      return prepare_arguments_on_device();
+      return prepare_arguments_on_device(slot);
     }
     switch (parameter_type) {
       case ParameterType::kOneTupleOfArrays:
-        argument_ptrs = CreateArgumentPointersBasedOnAliasing(
-            output_buffers, device_buffers,
+        argument_ptr_sets[slot] = CreateArgumentPointersBasedOnAliasing(
+            output_buffer_sets[slot], device_buffer_sets[slot],
             get_output_index_for_one_tuple_of_arrays);
         break;
       case ParameterType::kOneListOfArrays:
-        argument_ptrs = CreateArgumentPointersBasedOnAliasing(
-            output_buffers, device_buffers,
+        argument_ptr_sets[slot] = CreateArgumentPointersBasedOnAliasing(
+            output_buffer_sets[slot], device_buffer_sets[slot],
             get_output_index_for_one_list_of_arrays);
         break;
       case ParameterType::kOther:
-        argument_ptrs = CreateArgumentPointersFromDeviceBuffers(device_buffers);
+        argument_ptr_sets[slot] =
+            CreateArgumentPointersFromDeviceBuffers(device_buffer_sets[slot]);
         break;
     }
     return absl::OkStatus();
@@ -659,6 +666,7 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
   }
   bool has_active_profiler_session = false;
   for (int repeat = 0; repeat < running_options.num_repeats; ++repeat) {
+    const size_t slot = static_cast<size_t>(repeat) % num_slots;
     const bool is_last_repeat = (repeat == running_options.num_repeats - 1);
     const bool profile_current_repeat =
         (running_options.profiler != nullptr) &&
@@ -666,9 +674,16 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
                        running_options.num_repeats_with_profiler) &&
         (!running_options.multipass_profiling || is_last_repeat);
 
-    if (repeat == 0 || running_options.recreate_buffers_between_repeats) {
-      VLOG(1) << "Creating argument buffers. repeat = " << repeat;
-      ABSL_RETURN_IF_ERROR(prepare_arguments_on_device());
+    if (repeat == 0) {
+      for (size_t s = 0; s < num_slots; ++s) {
+        VLOG(1) << "Creating argument buffers. repeat = " << repeat
+                << ", slot = " << s;
+        ABSL_RETURN_IF_ERROR(prepare_arguments_on_device(s));
+      }
+    } else if (running_options.recreate_buffers_between_repeats) {
+      VLOG(1) << "Creating argument buffers. repeat = " << repeat
+              << ", slot = " << slot;
+      ABSL_RETURN_IF_ERROR(prepare_arguments_on_device(slot));
     }
 
     VLOG(1) << "FunctionalHloRunner: ExecuteOnDevices started (repeat = "
@@ -693,10 +708,9 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
       auto execute_once = [&]() -> absl::Status {
         futures->clear();
         const absl::Time execute_start = absl::Now();
-        ABSL_ASSIGN_OR_RETURN(
-            std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>
-                new_output_buffers,
-            executable->Execute(argument_ptrs, execute_options, futures));
+        ABSL_ASSIGN_OR_RETURN(BufferTable new_output_buffers,
+                              executable->Execute(argument_ptr_sets[slot],
+                                                  execute_options, futures));
         absl::Status execute_status;
         for (Future<>& future : *futures) {
           execute_status.Update(future.Await());
@@ -705,7 +719,7 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
           *running_options.total_run_time += absl::Now() - execute_start;
         }
         ABSL_RETURN_IF_ERROR(execute_status);
-        output_buffers = std::move(new_output_buffers);
+        output_buffer_sets[slot] = std::move(new_output_buffers);
         return absl::OkStatus();
       };
 
@@ -718,7 +732,7 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
             break;
           }
           if (executed_in_multipass) {
-            ABSL_RETURN_IF_ERROR(refresh_argument_ptrs());
+            ABSL_RETURN_IF_ERROR(refresh_argument_ptrs(slot));
           }
           running_options.profiler->StartPass();
           running_options.profiler->PushRange("hlo_runner_pass");
@@ -750,12 +764,16 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
     VLOG(1) << "FunctionalHloRunner: ExecuteOnDevices succeeded (repeat = "
             << repeat << ")";
     if (!is_last_repeat && !running_options.recreate_buffers_between_repeats) {
-      ABSL_RETURN_IF_ERROR(refresh_argument_ptrs());
+      ABSL_RETURN_IF_ERROR(refresh_argument_ptrs(slot));
     }
   }
 
+  const size_t last_slot =
+      running_options.num_repeats > 0
+          ? static_cast<size_t>(running_options.num_repeats - 1) % num_slots
+          : 0;
   ABSL_ASSIGN_OR_RETURN(PerDeviceLiteralVecType results,
-                        FetchAndLogOutput(client, output_buffers,
+                        FetchAndLogOutput(client, output_buffer_sets[last_slot],
                                           running_options.module_output_mode,
                                           running_options.log_input_output()));
   return results;
